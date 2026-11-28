@@ -520,7 +520,7 @@ Secrets (API keys and tokens) are asked for with a hidden prompt when you add a 
 [Managing providers and zones](#managing-providers-and-zones) for the other ways to supply them.
 
 * Cloudflare - tested working
-* Dreamhost - tested working
+* Dreamhost - v1 API (Nov 2026); not yet tested live
 * AWS Route 53 - to be tested
 * GCP Cloud DNS - to be tested
 * DNS Made Easy - to be tested
@@ -539,8 +539,9 @@ Secrets (API keys and tokens) are asked for with a hidden prompt when you add a 
 
 ### Dreamhost
 
-1. Go to https://panel.dreamhost.com/index.cgi?tree=home.api
-2. Create a key with **dns-\*** permissions
+1. Go to https://panel.dreamhost.com/?tree=api.dashboard
+2. Create a key with the **dns:read** and **dns:write** permissions (keys from the old
+   API, retired in November 2026, no longer work)
 3. Add the provider:
    ```bash
    ./cert_manager.rb add-provider dreamhost --type dreamhost --zone example.org

@@ -3,27 +3,38 @@
 require 'net/http'
 require 'uri'
 require 'json'
+require 'securerandom'
 require_relative 'base'
 
 module CertManager
   module DNSProviders
-    # Dreamhost DNS API provider implementation
-    # Uses the Dreamhost API to manage DNS TXT records
+    # Dreamhost DNS provider using the v1 REST API (https://api.dreamhost.com/v1).
+    # The legacy ?cmd= API was shut off in November 2026.
     #
     # Required credentials:
-    #   - api_key: Dreamhost API key with dns-* permissions
+    #   - api_key: Dreamhost API key with the dns:read and dns:write permissions
     #
-    # Note: Dreamhost API doesn't return record IDs, so removal requires
-    # the original record name and value.
+    # Records have no IDs: they are addressed by zone, relative name, type and
+    # value. Writes are asynchronous (HTTP 202 + a task), so each add/delete
+    # waits for its task to succeed before returning.
     #
     # @example Configuration
-    #   dns_providers:
-    #     my_dreamhost:
+    #   providers:
+    #     dreamhost_dns:
     #       type: dreamhost
-    #       api_key: your-api-key-here
+    #       credentials:
+    #         api_key: ENC[v1:...]
+    #       zones:
+    #         - example.org
     #
     class Dreamhost < Base
-      API_BASE = 'https://api.dreamhost.com'
+      API_BASE = 'https://api.dreamhost.com/v1'
+
+      # Task polling: interval and overall limit, in seconds
+      TASK_POLL_INTERVAL = 1
+      TASK_TIMEOUT = 60
+      TASK_PENDING = 'scheduled'
+      TASK_SUCCESS = 'success'
 
       def self.provider_type
         'dreamhost'
@@ -42,115 +53,81 @@ module CertManager
         @api_key = credentials['api_key']
       end
 
-      # Add a TXT record via Dreamhost API
+      # Add a TXT record and wait for Dreamhost to apply it
       #
-      # @param domain [String] The domain being validated (unused, for interface)
+      # @param domain [String] The domain being validated (selects the zone)
       # @param record_name [String] Full DNS record name
       # @param value [String] The challenge token value
-      # @return [Hash] Record identifier containing name and value for removal
+      # @return [String] JSON identifier with record_name and value for removal
       def add_txt_record(domain, record_name, value)
-        # Store original value for the record ID (before any quoting)
-        original_value = value
+        zone = extract_root_domain(domain)
+        body = { records: [{ name: relative_name(record_name, zone), type: 'TXT',
+                             fields: { content: unquote_txt_value(value) } }] }
 
-        params = {
-          key: @api_key,
-          cmd: 'dns-add_record',
-          record: record_name,
-          type: 'TXT',
-          value: value,
-          format: 'json'
-        }
+        write_request(Net::HTTP::Post, zone, body, 'add TXT record')
 
-        response = make_api_request(params)
-        data = parse_response(response)
-
-        if data['result'] != 'success'
-          raise DNSProviderError, "Dreamhost API failed to add TXT record: #{data['data']}"
-        end
-
-        # Dreamhost doesn't return an ID, return composite identifier
-        # Use original value for removal
-        { record_name: record_name, value: original_value }.to_json
+        { record_name: record_name, value: value }.to_json
       end
 
-      # Remove a TXT record via Dreamhost API
+      # Remove a TXT record and wait for Dreamhost to apply it. A record that
+      # no longer exists is treated as already removed.
       #
-      # @param domain [String] The domain (unused, for interface)
-      # @param record_id [String] JSON string with record_name and value
+      # @param domain [String] The domain that was validated (selects the zone)
+      # @param record_id [String] JSON identifier from add_txt_record
       # @param value [String] The challenge value (used if record_id doesn't contain it)
       # @return [Boolean] True if successful
       def remove_txt_record(domain, record_id, value = nil)
-        # Parse the record identifier
-        record_info = parse_record_id(record_id, value)
+        info = parse_record_id(record_id, value)
+        wanted = unquote_txt_value(info[:value])
 
-        params = {
-          key: @api_key,
-          cmd: 'dns-remove_record',
-          record: record_info[:record_name],
-          type: 'TXT',
-          value: record_info[:value],
-          format: 'json'
-        }
+        # Delete with the exact value Dreamhost stores, as listed
+        record = find_txt_records(domain, info[:record_name]).find { |r| unquote_txt_value(r[:value]) == wanted }
+        return true unless record
 
-        response = make_api_request(params)
-        data = parse_response(response)
-
-        if data['result'] != 'success'
-          # Ignore "record not found" errors during cleanup
-          unless data['data'].to_s.include?('no such record')
-            raise DNSProviderError, "Dreamhost API failed to remove TXT record: #{data['data']}"
-          end
-        end
-
+        zone = extract_root_domain(domain)
+        body = { record: { name: relative_name(info[:record_name], zone), type: 'TXT', value: record[:value] } }
+        write_request(Net::HTTP::Delete, zone, body, 'remove TXT record', missing_ok: true)
         true
       end
 
-      # List all DNS records for a domain
+      # List DNS records in a zone, optionally filtered
       #
-      # @param domain [String] The domain to query
-      # @return [Array<Hash>] All DNS records
-      def list_records(domain = nil)
-        params = {
-          key: @api_key,
-          cmd: 'dns-list_records',
-          format: 'json'
-        }
+      # @param domain [String] A domain in the zone to query
+      # @param name [String, nil] Relative record name filter
+      # @param type [String, nil] Record type filter
+      # @return [Array<Hash>] Records as returned by the API
+      def list_records(domain, name: nil, type: nil)
+        zone = extract_root_domain(domain)
+        uri = zone_uri(zone)
+        query = { name: name, type: type }.compact
+        uri.query = URI.encode_www_form(query) unless query.empty?
 
-        response = make_api_request(params)
-        data = parse_response(response)
-
-        if data['result'] != 'success'
-          raise DNSProviderError, "Dreamhost API failed to list records: #{data['data']}"
-        end
-
-        records = data['data'] || []
-
-        # Filter by domain if specified
-        if domain
-          root = extract_root_domain(domain)
-          records = records.select { |r| r['record'].end_with?(root) }
-        end
-
-        records
+        data = request_json(Net::HTTP::Get.new(uri), 'list records')
+        data['data'] || []
       end
 
-      # Find existing TXT records matching criteria
+      # Find existing TXT records with the given full name
       #
-      # @param domain [String] The domain to search
-      # @param record_name [String] The record name to find
-      # @return [Array<Hash>] Matching records
+      # @param domain [String] A domain in the zone to search
+      # @param record_name [String] Full DNS record name
+      # @return [Array<Hash>] Matching records (:id, :record_name, :value)
       def find_txt_records(domain, record_name)
-        all_records = list_records(domain)
+        zone = extract_root_domain(domain)
+        records = list_records(domain, name: relative_name(record_name, zone), type: 'TXT')
 
-        all_records.select do |record|
-          record['type'] == 'TXT' && record['record'] == record_name
-        end.map do |record|
+        records.select { |r| r['type'] == 'TXT' && r['domain'].to_s.casecmp?(record_name.chomp('.')) }.map do |r|
           {
-            id: { record_name: record['record'], value: record['value'] }.to_json,
-            record_name: record['record'],
-            value: record['value']
+            id: { record_name: record_name, value: r['value'] }.to_json,
+            record_name: r['domain'],
+            value: r['value']
           }
         end
+      end
+
+      # The v1 API has no account-wide DNS listing, so credentials can only be
+      # checked against a configured zone
+      def verify_credentials(zones = [])
+        zones.any? ? super : false
       end
 
       # Override propagation wait - Dreamhost can be slower
@@ -160,26 +137,89 @@ module CertManager
 
       private
 
-      def make_api_request(params)
-        uri = URI(API_BASE)
-        uri.query = URI.encode_www_form(params)
-
-        request = Net::HTTP::Get.new(uri)
-        make_http_request(uri, request)
+      def zone_uri(zone)
+        URI("#{API_BASE}/dns/#{URI.encode_www_form_component(zone)}")
       end
 
-      def parse_response(response)
-        unless response.is_a?(Net::HTTPSuccess)
-          raise DNSProviderError, "Dreamhost API HTTP error: #{response.code} - #{response.body}"
-        end
-
-        begin
-          JSON.parse(response.body)
-        rescue JSON::ParserError => e
-          raise DNSProviderError, "Dreamhost API returned invalid JSON: #{e.message}\nBody: #{response.body[0..500]}"
-        end
+      # Record name relative to the zone ('@' for the apex)
+      def relative_name(record_name, zone)
+        relative = extract_relative_name(record_name, zone)
+        relative.empty? ? '@' : relative
       end
 
+      # Send an asynchronous write (POST/DELETE) and wait for its task
+      def write_request(klass, zone, body, operation, missing_ok: false)
+        request = klass.new(zone_uri(zone))
+        request['Content-Type'] = 'application/json'
+        request['Idempotency-Key'] = SecureRandom.uuid
+        request.body = body.to_json
+
+        data = request_json(request, operation, missing_ok: missing_ok)
+        wait_for_task(data, operation) if data
+      end
+
+      # Poll a write's task until it leaves the scheduled state
+      def wait_for_task(data, operation)
+        task_id = data['taskId']
+        status = data['status']
+        deadline = monotonic_now + TASK_TIMEOUT
+
+        while status == TASK_PENDING
+          if monotonic_now >= deadline
+            raise DNSProviderError, "Dreamhost API timed out waiting to #{operation} (task #{task_id})"
+          end
+
+          pause(TASK_POLL_INTERVAL)
+          task = request_json(Net::HTTP::Get.new(URI("#{API_BASE}/tasks/#{task_id}")), "check task #{task_id}")
+          status = task['status']
+        end
+
+        return if status.nil? || status == TASK_SUCCESS
+
+        raise DNSProviderError, "Dreamhost API failed to #{operation}: task #{task_id} ended with status '#{status}'"
+      end
+
+      # Perform an authenticated request and parse the JSON body
+      # @return [Hash, nil] parsed body, or nil for a 404 when missing_ok
+      def request_json(request, operation, missing_ok: false)
+        request['Authorization'] = "Bearer #{@api_key}"
+        request['Accept'] = 'application/json'
+
+        response = make_http_request(request.uri, request)
+        return nil if missing_ok && response.code == '404'
+
+        raise DNSProviderError, error_message(response, operation) unless response.is_a?(Net::HTTPSuccess)
+
+        body = response.body.to_s
+        body.strip.empty? ? {} : JSON.parse(body)
+      rescue JSON::ParserError => e
+        raise DNSProviderError, "Dreamhost API returned invalid JSON: #{e.message}\nBody: #{body[0..500]}"
+      end
+
+      def error_message(response, operation)
+        data = begin
+          JSON.parse(response.body.to_s)
+        rescue JSON::ParserError
+          {}
+        end
+        data = {} unless data.is_a?(Hash)
+
+        message = +"Dreamhost API failed to #{operation}: HTTP #{response.code}"
+        message << " #{data['code']}" if data['code']
+        message << " - #{data['message']}" if data['message']
+        permissions = Array(data['requiredPermissions'])
+        message << " (the API key needs: #{permissions.join(', ')})" if permissions.any?
+        message << " (retry after #{response['Retry-After']}s)" if response['Retry-After']
+        message
+      end
+
+      def monotonic_now
+        Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      end
+
+      def pause(seconds)
+        sleep(seconds)
+      end
     end
   end
 end
