@@ -30,9 +30,10 @@ module CertManager
     class Dreamhost < Base
       API_BASE = 'https://api.dreamhost.com/v1'
 
-      # Task polling: interval and overall limit, in seconds
-      TASK_POLL_INTERVAL = 1
-      TASK_TIMEOUT = 60
+      # Task polling: interval and overall limit, in seconds. Writes can take
+      # minutes (a 185s task has been observed), so the limit is generous
+      TASK_POLL_INTERVAL = 5
+      TASK_TIMEOUT = 300
       TASK_PENDING = 'scheduled'
       TASK_SUCCESS = 'success'
 
@@ -166,7 +167,8 @@ module CertManager
 
         while status == TASK_PENDING
           if monotonic_now >= deadline
-            raise DNSProviderError, "Dreamhost API timed out waiting to #{operation} (task #{task_id})"
+            raise DNSProviderError, "Dreamhost API timed out waiting to #{operation} (task #{task_id}); " \
+                                       "the change may still apply, so run `cleanup` for this certificate later"
           end
 
           pause(TASK_POLL_INTERVAL)

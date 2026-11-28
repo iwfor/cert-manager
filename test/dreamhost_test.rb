@@ -60,7 +60,7 @@ class DreamhostProviderTest < Test::Unit::TestCase
     stuck = [200, { 'taskId' => '9', 'status' => 'scheduled' }]
     provider, = provider_with([202, stuck[1]], *Array.new(5, stuck))
     clock = 0
-    provider.define_singleton_method(:monotonic_now) { clock += 20 }
+    provider.define_singleton_method(:monotonic_now) { clock += 100 }
 
     error = assert_raise(CertManager::DNSProviders::DNSProviderError) do
       provider.add_txt_record('example.com', '_acme-challenge.example.com', 'tok')
