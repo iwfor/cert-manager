@@ -520,7 +520,7 @@ Secrets (API keys and tokens) are asked for with a hidden prompt when you add a 
 [Managing providers and zones](#managing-providers-and-zones) for the other ways to supply them.
 
 * Cloudflare - tested working
-* Dreamhost - v1 API (Nov 2026); not yet tested live
+* Dreamhost - tested working (v1 API)
 * AWS Route 53 - to be tested
 * GCP Cloud DNS - to be tested
 * DNS Made Easy - to be tested
